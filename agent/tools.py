@@ -944,16 +944,9 @@ def build_tools(policy: Policy, cfg: dict) -> Registry:
 
     SIZES = {"square": (480, 480), "landscape": (640, 368), "portrait": (368, 640)}
 
-    @reg.add("comfy_video",
-             "Make a short video with ComfyUI (Wan 2.2). Use this for ANY request to make a video, animation or clip. "
-             "prompt: ONE vivid sentence built from what the USER asked for: the subject they named + what it does + where + "
-             "light or camera. Never reuse words that are not in their request. With image= (a picture in your workspace) it "
-             "animates that picture and the prompt describes only the MOTION. seconds 1-5 (default 2), size "
-             "square|landscape|portrait. Takes 30-90 seconds. The video is saved in comfy/ and shown in the chat.",
-             {"prompt": S, "image": S, "seconds": N, "size": S, "seed": I}, ["prompt"])
-    def comfy_video(prompt: str, image: str = "", seconds: float = 2, size: str = "square", seed: int = -1):
-        if (problem := off_topic(prompt)):
-            return problem
+    def render_clip(prompt: str, image: str = "", seconds: float = 2, size: str = "square", seed: int = -1):
+        """The clip renderer shared by comfy_video and make_movie. Returns (path or None, message). It does not judge the
+        prompt and does not post anything to the chat; the callers do that."""
         w, h = SIZES.get(size.lower(), SIZES["square"])
         frames = 16 * max(1, min(5, round(float(seconds or 2)))) + 1          # 16 frames per second
         seed = random.randint(1, 2**31) if seed < 0 else seed
@@ -977,10 +970,26 @@ def build_tools(policy: Policy, cfg: dict) -> Registry:
             res = attempt(w, h, frames)
         files = re.findall(r"^(/\S+\.(?:webm|mp4))$", str(res), re.M)
         if not files:
-            return str(res)[:700]
-        return (f"Made a {frames // 16}-second {w}x{h} video ({'from your picture' if image else 'from text'}, seed {seed})."
-                f"{retried}\n"
-                + reg.tools["share_file"].fn(path=files[0], caption=prompt[:100]))
+            return None, str(res)[:700]
+        return files[0], (f"Made a {frames // 16}-second {w}x{h} video ({'from your picture' if image else 'from text'}, "
+                          f"seed {seed}).{retried}")
+
+    reg.render_clip = render_clip                 # make_movie (tools_film.py) renders its shots through this
+
+    @reg.add("comfy_video",
+             "Make a short video with ComfyUI (Wan 2.2). Use this for ANY request to make a video, animation or clip. "
+             "prompt: ONE vivid sentence built from what the USER asked for: the subject they named + what it does + where + "
+             "light or camera. Never reuse words that are not in their request. With image= (a picture in your workspace) it "
+             "animates that picture and the prompt describes only the MOTION. seconds 1-5 (default 2), size "
+             "square|landscape|portrait. Takes 30-90 seconds. The video is saved in comfy/ and shown in the chat.",
+             {"prompt": S, "image": S, "seconds": N, "size": S, "seed": I}, ["prompt"])
+    def comfy_video(prompt: str, image: str = "", seconds: float = 2, size: str = "square", seed: int = -1):
+        if (problem := off_topic(prompt)):
+            return problem
+        path, msg = render_clip(prompt, image, seconds, size, seed)
+        if not path:
+            return msg
+        return msg + "\n" + reg.tools["share_file"].fn(path=path, caption=prompt[:100])
 
     # what each installed model is good for, and whether a ready tool covers it
     CAPS = [
@@ -1111,6 +1120,8 @@ def build_tools(policy: Policy, cfg: dict) -> Registry:
 
     from .tools_extra import add_extra_tools
     add_extra_tools(reg, policy, cfg)
+    from .tools_film import add_film_tools
+    add_film_tools(reg, policy, cfg)          # make_movie, join_clips, mix_audio, extract_frame, list_movies
     drop_unsupported_tools(reg)      # drop the Windows implementations on Linux ...
     if not IS_WINDOWS:               # ... and register the Linux ones whose backend works on this machine
         from .tools_linux import add_linux_tools

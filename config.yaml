@@ -135,5 +135,10 @@ video:
   command: []
   timeout_s: 1800
 
+film:
+  # Short films (make_movie): the most shots one call may render. Each generated shot takes about a minute and a half of GPU time,
+  # so 30 shots is roughly 45 minutes. Longer films: make them in parts and join the parts with join_clips.
+  max_shots: 30
+
 scheduler:
   task_folder: Mochi                      # Windows Task Scheduler folder (scheduling is Windows-only)

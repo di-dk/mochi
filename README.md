@@ -438,6 +438,23 @@ Studio contract (any program works):
 - The last stdout line is `RESULT {"ok": true, "video": ..., "folder": ..., "seconds": ..., "style": ...}`, or
   `RESULT {"ok": false, "error": "..."}`. The error is shown to Mochi so she can fix the script.
 
+## Short films
+
+Ask her for a film, a trailer or a story told in several shots and she directs it herself, in ONE `make_movie` call: she writes a
+storyboard, renders each shot with ComfyUI (Wan 2.2), speaks the narration with her own voice, burns in captions, joins the shots
+(cuts or fades) and files everything in `workspace/movies/<title>/`.
+
+- **Continuity.** A shot marked `continue` starts from the last frame of the shot before, so a character and a place carry on
+  from shot to shot. Recurring characters are described word for word in every shot.
+- **Editing.** Every finished shot is kept, keyed by what defines it. After a failure she resumes from the failed shot, and when you
+  ask for a change only the changed shots are rendered again (`list_movies` shows a film's storyboard, `movie.json`).
+- **Your own footage.** A shot can be one of your clips (with a trim) or a title card, and `join_clips`, `mix_audio` and
+  `extract_frame` are plain ffmpeg tools that work without ComfyUI. Voice-over and music can be added to any video.
+- **Honest limits.** Wan makes 1-5 second shots at 640x368 (or 368x640, 480x480), about 1.5 minutes of GPU time each, so a one-minute
+  film is roughly 20 shots and half an hour. At most `film.max_shots` (30) per call; longer films are made in parts and joined.
+  There is no generated music yet: give her an audio file to play under the film. Needs `ffmpeg`; narration needs the voice
+  packages (`./setup.sh`). Her recipe is `skills/make-short-film.md`.
+
 ## Customize
 
 - **Personality:** edit `persona.md`.
