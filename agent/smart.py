@@ -19,7 +19,7 @@ GROUPS: dict[str, set[str]] = {
                 "app_keys", "app_close", "clipboard_get", "clipboard_set"},
     "docs": {"create_pdf", "inspect_pdf", "create_docx", "read_document", "read_spreadsheet", "create_spreadsheet",
              "translate_text"},
-    "media": {"make_movie", "join_clips", "mix_audio", "extract_frame", "list_movies", "comfy_status", "comfy_list_models", "comfy_txt2img", "comfy_run_workflow", "image_edit",
+    "media": {"plan_movie", "make_movie", "join_clips", "mix_audio", "extract_frame", "list_movies", "comfy_status", "comfy_list_models", "comfy_txt2img", "comfy_run_workflow", "image_edit",
               "view_image", "media_convert", "media_info", "make_video", "list_my_videos", "share_file", "find_my_files", "comfy_node_info", "draw_myself", "comfy_video", "comfy_capabilities", "comfy_check", "comfy_start"},
     "system": {"schedule_task", "list_scheduled_tasks", "delete_scheduled_task", "system_info", "list_processes",
                "kill_process", "notify", "zip_files", "unzip", "speak", "weather", "disk_usage", "nepali_date", "nepali_format",

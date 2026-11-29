@@ -217,6 +217,24 @@ def make_policy(cfg: dict, approver=None) -> Policy:
                   audit_max_bytes=int(float((cfg.get("privacy") or {}).get("audit_max_mb", 5)) * 1024 * 1024))
 
 
+def free_comfy_vram(cfg: dict) -> bool:
+    """Ask a running ComfyUI to release the GPU memory it caches (models reload by themselves on its next job).
+    Without this, ComfyUI work done outside Mochi leaves the GPU full, Ollama can only load part of the language model
+    and every answer crawls or times out ("lost connection"). Cheap and silent: nothing happens if ComfyUI is not running."""
+    c = cfg.get("comfyui") or {}
+    if not c.get("free_before_llm", True) or not c.get("url"):
+        return False
+    url = c["url"].rstrip("/")
+    try:
+        dev = (httpx.get(f"{url}/system_stats", timeout=2).json().get("devices") or [{}])[0]
+        if (dev.get("vram_total", 0) - dev.get("vram_free", 0)) < 1 << 30:   # GPU not under pressure: leave ComfyUI alone
+            return False
+        httpx.post(f"{url}/free", json={"unload_models": True, "free_memory": True}, timeout=5)
+        return True
+    except (httpx.HTTPError, ValueError, AttributeError, IndexError):
+        return False
+
+
 def ensure_llm(cfg: dict, log: Callable[[str], None] = print) -> None:
     """Start the LM Studio server and load the model with the configured context if needed."""
     llm = cfg["llm"]
@@ -232,6 +250,7 @@ def ensure_llm(cfg: dict, log: Callable[[str], None] = print) -> None:
         if names and llm["model"] not in names:
             raise RuntimeError(f"The server has no model named {llm['model']!r}. It has: "
                                f"{', '.join(sorted(n for n in names if n))}. Set llm.model in config.local.yaml.")
+        free_comfy_vram(cfg)
         return
     try:
         httpx.get(f"{llm['base_url']}/models", timeout=3).raise_for_status()
@@ -444,6 +463,39 @@ class Agent:
             del self.messages[1:idx]
 
     def _complete(self, kwargs: dict, quiet: bool = False) -> tuple[str, list[dict]]:
+        """One model call. Some models (Qwen and others) sometimes write a long tool call as plain text,
+        <tool_call>{"name": ..., "arguments": {...}}, when the server cannot parse it. That is turned back into a real call."""
+        content, calls = self._complete_failover(kwargs, quiet)
+        if not calls and content and "<tool_call>" in content:
+            content, calls = self._text_tool_calls(content)
+        return content, calls
+
+    def _text_tool_calls(self, content: str) -> tuple[str, list[dict]]:
+        """(the text without the calls, the calls) for <tool_call>{json}</tool_call> written in a reply. Only tools that exist
+        are accepted, a missing closing tag is fine, anything that is not valid JSON is left alone as plain text."""
+        dec, calls, keep, pos = json.JSONDecoder(), [], [], 0
+        for m in re.finditer(r"<tool_call>\s*", content):
+            if m.start() < pos:
+                continue
+            try:
+                obj, end = dec.raw_decode(content, m.end())
+            except ValueError:
+                continue
+            args = obj.get("arguments", obj.get("parameters", {})) if isinstance(obj, dict) else None
+            if not isinstance(obj, dict) or obj.get("name") not in self.registry.tools or not isinstance(args, (dict, str)):
+                continue
+            keep.append(content[pos:m.start()])
+            tail = re.match(r"\s*</tool_call>", content[end:])
+            pos = end + (tail.end() if tail else 0)
+            calls.append({"id": f"text_{len(calls)}_{os.urandom(3).hex()}", "name": obj["name"],
+                          "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)})
+        if not calls:
+            return content, []
+        keep.append(content[pos:])
+        self.policy.audit("text_tool_call", tools=[c["name"] for c in calls])
+        return "".join(keep).strip(), calls
+
+    def _complete_failover(self, kwargs: dict, quiet: bool = False) -> tuple[str, list[dict]]:
         """One model call, with failover: if the main model server cannot be reached (down, overloaded, 5xx) and `llm.fallback`
         names a backup (base_url + model, optional api_key_env), she switches to it for the rest of the session and says so."""
         fb = (self.cfg["llm"].get("fallback") or {})
@@ -589,6 +641,7 @@ class Agent:
 
     def run(self, user_text: str, attachments: list | None = None) -> str:
         self.stop.clear()
+        free_comfy_vram(self.cfg)   # ComfyUI must not be sitting on the GPU memory the language model needs
         note, images = self.attach_note(attachments) if attachments else ("", [])
         if attachments and not user_text.strip():
             user_text = "Please look at the attached file(s) and tell me what they are and what is in them."

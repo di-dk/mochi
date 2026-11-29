@@ -47,6 +47,26 @@ SHOT = {"type": "object", "properties": {
     "caption": {"type": "string", "description": "Short on-screen subtitle for this shot."}}}
 
 
+PLAN_SHOT = {"type": "object", "properties": {
+    "action": {"type": "string", "description": "ONE sentence: what we SEE happen in this shot (who does what, where)."},
+    "camera": {"type": "string", "description": "Optional: wide, close-up, push in, pan left, handheld, low angle..."},
+    "characters": {"type": "array", "items": {"type": "string"}, "description": "Names (from the cast) who are in this shot."},
+    "seconds": {"type": "number", "description": "1-5 (default 5)."},
+    "narration": {"type": "string", "description": "Optional voice-over, 1-2 short sentences."},
+    "caption": {"type": "string", "description": "Optional on-screen words, 2-6 words."},
+    "continue": {"type": "boolean", "description": "Default true after the first shot of a scene (the action flows on); false = cut to a new view."}},
+    "required": ["action"]}
+PLAN_SCENE = {"type": "object", "properties": {
+    "title": {"type": "string"},
+    "setting": {"type": "string", "description": "Where and when, with light and weather: used in every shot of the scene."},
+    "shots": {"type": "array", "items": PLAN_SHOT, "description": "3-6 shots that tell this scene."}},
+    "required": ["setting", "shots"]}
+PLAN_CHARACTER = {"type": "object", "properties": {
+    "name": {"type": "string"},
+    "look": {"type": "string", "description": "Fixed appearance: age, hair, face, clothes, colours. Pasted into every shot they are in."}},
+    "required": ["name", "look"]}
+
+
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")[:40] or "movie"
 
@@ -68,6 +88,26 @@ def asked_shots(request: str) -> int:
         w = m.group(1).lower()
         nums.append(int(w) if w.isdigit() else NUMBER_WORDS[w])
     return max(nums) if nums else 0
+
+
+UNIT_WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "ten": 10, "fifteen": 15,
+              "twenty": 20, "thirty": 30, "forty": 40, "sixty": 60}
+ASKED_LENGTH = re.compile(r"\b(half\s+a|half|\d+(?:\.\d+)?|" + "|".join(UNIT_WORDS) + r")[\s-]*(minutes?|mins?|seconds?|secs?)\b", re.I)
+
+
+def asked_seconds(request: str) -> float:
+    """How long a video the user's own words ask for ('one minute', '90 seconds', 'half a minute'), or 0 when none."""
+    best = 0.0
+    for m in ASKED_LENGTH.finditer(request or ""):
+        w, unit = m.group(1).lower().replace("  ", " "), m.group(2).lower()
+        n = 0.5 if w.startswith("half") else float(w) if w[0].isdigit() else UNIT_WORDS[w]
+        best = max(best, n * (60 if unit.startswith("min") else 1))
+    return best
+
+
+def shots_for(seconds: float) -> int:
+    """Generated shots of 5 s that make up a film of that length."""
+    return max(1, int(-(-seconds // 5)))
 
 
 class FilmError(RuntimeError):
@@ -261,6 +301,72 @@ def add_film_tools(reg: Registry, policy: Policy, cfg: dict) -> None:
         except FilmError:
             return None
 
+    # ------------------------------------------------------------------ the plan
+
+    def request_guard(title: str, n_shots: int, planned: float, tool: str) -> str:
+        """A small model miscounts ('three shots' becomes two, 'a minute' becomes 15 s). Compare with the user's own words.
+        The call is refused with a precise fix up to a few times per request (a model that repeats the same short plan is
+        refused again); after that it goes through, so a model that cannot comply never loops forever."""
+        counts = getattr(reg, "film_guard_counts", None)
+        if counts is None:
+            counts = reg.film_guard_counts = {}
+        req = getattr(reg, "user_request", "") or ""
+        want, secs = asked_shots(req), asked_seconds(req)
+        if want and n_shots < want and counts.get((req, "n"), 0) < 2:            # a new request starts a new budget
+            counts[(req, "n")] = counts.get((req, "n"), 0) + 1
+            return (f"ERROR: the user asked for {want} shots but your {tool} has only {n_shots} (title and end cards do not count). "
+                    f"Use at least {want} shots that each have an action, then call {tool} again.")
+        if secs >= 10 and planned < 0.8 * secs and counts.get((req, "len"), 0) < 3:
+            counts[(req, "len")] = counts.get((req, "len"), 0) + 1
+            k = shots_for(secs)
+            return (f"ERROR: the user asked for about {round(secs)} seconds but your {tool} adds up to only {round(planned)} seconds "
+                    f"({n_shots} shots). Repeating it will not work. A shot is at most 5 seconds, so write {k} shots of seconds=5 in "
+                    f"total, for example {min(6, max(2, k // 4))} scenes of {-(-k // min(6, max(2, k // 4)))} shots each, each shot a "
+                    f"different action that moves the story on. Then call {tool} again.")
+        return ""
+
+    def load_plan(slug: str) -> dict | None:
+        f = movies / slug / "plan.json"
+        try:
+            return json.loads(f.read_text(encoding="utf-8")) if f.is_file() else None
+        except ValueError:
+            return None
+
+    def compose_prompt(plan: dict, scene: dict, shot: dict) -> str:
+        """Style + the cast's fixed looks + the scene's setting + the action + the camera, built here (not by the model),
+        so every shot of a character and a film looks the same."""
+        cast = {c["name"].lower(): c["look"].strip().rstrip(".") for c in plan.get("characters", [])}
+        who = [cast[n.lower()] for n in shot.get("characters") or [] if n.lower() in cast]
+        parts = [plan["style"].strip().rstrip("."), *who, scene["setting"].strip().rstrip("."), shot["action"].strip().rstrip("."),
+                 (shot.get("camera") or "").strip().rstrip(".")]
+        return (". ".join(p for p in parts if p) + ".")[:900]
+
+    def expand_plan(plan: dict) -> list[dict]:
+        shots: list[dict] = []
+        if plan.get("title_card", True):
+            shots.append({"card": plan["title"], "seconds": 2})
+        for scene in plan["scenes"]:
+            for j, sh in enumerate(scene["shots"]):
+                shots.append({"prompt": compose_prompt(plan, scene, sh), "seconds": sh.get("seconds") or plan.get("default_seconds", 5),
+                              "continue": bool(sh.get("continue", j > 0)) and j > 0, "narration": sh.get("narration", ""),
+                              "caption": sh.get("caption", "")})
+        if plan.get("end_card", True):
+            shots.append({"card": "The End", "seconds": 2})
+        return shots
+
+    def plan_outline(plan: dict) -> str:
+        n = sum(len(sc["shots"]) for sc in plan["scenes"])
+        secs = sum(float(sh.get("seconds") or plan.get("default_seconds", 5)) for sc in plan["scenes"] for sh in sc["shots"])
+        secs += 2 * (bool(plan.get("title_card", True)) + bool(plan.get("end_card", True)))
+        lines = [f"PLAN '{plan['title']}': {len(plan['scenes'])} scenes, {n} shots, about {round(secs)} s of film "
+                 f"(about {round(n * MIN_PER_SHOT)} min to render).", f"Style: {plan['style']}"]
+        for c in plan.get("characters", []):
+            lines.append(f"Cast: {c['name']}: {c['look']}")
+        for i, sc in enumerate(plan["scenes"], 1):
+            lines.append(f"Scene {i}{': ' + sc['title'] if sc.get('title') else ''} ({sc['setting']}): "
+                         + " / ".join(sh["action"][:70] for sh in sc["shots"]))
+        return "\n".join(lines)
+
     # ------------------------------------------------------------------ the movie
     def check_shots(shots: list) -> None:
         if not shots:
@@ -421,18 +527,67 @@ def add_film_tools(reg: Registry, policy: Policy, cfg: dict) -> None:
         return msg + "\nThe movie is finished. Tell the user where it is; do not render it again unless they ask for changes."
 
     # ------------------------------------------------------------------ tools
+    @reg.add("plan_movie",
+             "STEP 1 of making a film: write the plan before any video is made. Give the title, the one-line idea, ONE art "
+             "style for the whole film, the cast with a fixed look each, and 2-6 scenes, each with its setting and 3-6 shots "
+             "(one action per shot, 5 s each). The plan is saved and a summary with the time estimate is returned. Show the "
+             "user a short summary, then call make_movie with just the title to build it. A shot is at most 5 seconds, so a "
+             "one-minute film is about 12 shots. Plans are editable: call plan_movie again with the same title.",
+             {"title": S, "idea": S, "style": {"type": "string", "description": "One art style for every shot, in the user's words "
+                                               "(medium, look, colours, mood)."},
+              "characters": {"type": "array", "items": PLAN_CHARACTER}, "scenes": {"type": "array", "items": PLAN_SCENE},
+              "size": {"type": "string", "enum": ["landscape", "portrait", "square"]},
+              "transition": {"type": "string", "enum": list(TRANSITIONS)},
+              "title_card": {"type": "boolean"}, "end_card": {"type": "boolean"}},
+             ["title", "style", "scenes"])
+    def plan_movie(title: str, style: str, scenes: list, idea: str = "", characters: list | None = None, size: str = "landscape",
+                   transition: str = "cut", title_card: bool = True, end_card: bool = True):
+        characters = [c for c in (characters or []) if isinstance(c, dict) and c.get("name") and c.get("look")]
+        if not (style or "").strip():
+            return "ERROR: give one art style for the whole film (it is added to every shot)."
+        if not scenes or not all(isinstance(sc, dict) and sc.get("shots") and sc.get("setting") for sc in scenes):
+            return "ERROR: give at least one scene, each with a setting and a list of shots."
+        names = {c["name"].lower() for c in characters}
+        for i, sc in enumerate(scenes, 1):
+            for j, sh in enumerate(sc["shots"], 1):
+                if not isinstance(sh, dict) or not (sh.get("action") or "").strip():
+                    return f"ERROR: scene {i} shot {j} needs an action (one sentence of what we see)."
+        notes = []
+        for sc in scenes:                                    # a name used in a shot but missing from the cast is added, not refused
+            for sh in sc["shots"]:
+                for nm in sh.get("characters") or []:
+                    if isinstance(nm, str) and nm.strip() and nm.lower() not in names:
+                        names.add(nm.lower())
+                        characters.append({"name": nm.strip(), "look": nm.strip()})
+                        notes.append(nm.strip())
+        n = sum(len(sc["shots"]) for sc in scenes)
+        if n > max_shots - 2:
+            return f"ERROR: {n} shots is more than one film can hold ({max_shots} with the cards). Plan it in parts (acts)."
+        plan = {"title": title, "idea": idea, "style": style, "characters": characters, "scenes": scenes,
+                "size": size if size in SIZES else "landscape", "transition": transition if transition in TRANSITIONS else "cut",
+                "title_card": bool(title_card), "end_card": bool(end_card), "default_seconds": 5,
+                "updated": time.strftime("%Y-%m-%d %H:%M")}
+        planned = sum(float(sh.get("seconds") or 5) for sc in scenes for sh in sc["shots"])
+        if (problem := request_guard(title, n, planned, "plan_movie")):
+            return problem
+        proj = movies / _slug(title)
+        policy.check_write(proj / "plan.json")
+        proj.mkdir(parents=True, exist_ok=True)
+        (proj / "plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
+        extra = (f"\nNote: {', '.join(notes)} had no fixed look in the cast, so they may not look the same in every shot. To fix that, "
+                 f"call plan_movie again with characters=[{{name, look}}] describing their appearance." if notes else "")
+        return (plan_outline(plan) + extra + f"\nSaved. NEXT: tell the user the plan in two or three lines, then call make_movie(title={title!r}) "
+                f"with no shots to build it. To change the plan, call plan_movie again with the same title.")
+
     @reg.add("make_movie",
-             "Make a short film in ONE call from a storyboard: renders each generated shot with ComfyUI (Wan), or uses the "
-             "user's own clips and title cards, adds optional voice-over narration and captions, joins everything with "
-             "the chosen transition and optional background music, and files it in workspace/movies/<title>/. "
-             "Shots are kept, so calling again with the same storyboard resumes after a failure and with an edited "
-             "storyboard only re-renders the shots that changed (this is how you edit a film). Each generated shot is "
-             "1-5 s and takes about a minute and a half. RULES: give exactly as many generated shots (each with a prompt) as the "
-             "user asked for, plus title/end cards on top, and never fewer; repeat the look of a recurring character or place "
-             "word for word in every prompt; set continue=true on a shot that carries on the action of the one before; give "
-             "each generated shot a short narration and caption unless told not to. More in the make-short-film skill.",
+             "STEP 2 of making a film: build it. make_movie(title) with NO shots builds the film saved by plan_movie: renders each "
+             "shot with ComfyUI (Wan), speaks the narration, burns in captions, joins everything and files it in "
+             "workspace/movies/<title>/. Shots are kept, so calling again resumes after a failure, and after the plan was "
+             "edited only the changed shots are rendered again. Or give shots yourself (a prompt = generated, clip = your own "
+             "video file, card = title text) for a small film. Each generated shot is 1-5 s and takes about a minute and a "
+             "half. For a film, ALWAYS call plan_movie first.",
              {"title": S,
-              "shots": {"type": "array", "items": SHOT, "description": "The storyboard, in order."},
+              "shots": {"type": "array", "items": SHOT, "description": "Leave out to build the plan saved by plan_movie."},
               "size": {"type": "string", "enum": ["landscape", "portrait", "square"]},
               "transition": {"type": "string", "enum": list(TRANSITIONS), "description": "Between shots. Default cut."},
               "transition_seconds": {"type": "number", "description": "Length of a fade/wipe, 0.2-1.5 (default 0.5)."},
@@ -442,23 +597,24 @@ def add_film_tools(reg: Registry, policy: Policy, cfg: dict) -> None:
               "music_volume": {"type": "number", "description": "0.05-1, default 0.18."},
               "duck": {"type": "boolean", "description": "Lower the music while the narration speaks (default true)."},
               "save_as": {"type": "string", "description": "Optional extra copy of the finished movie, e.g. a path in the workspace."}},
-             ["title", "shots"])
-    def make_movie(title: str, shots: list, size: str = "landscape", transition: str = "cut", transition_seconds: float = 0.5,
+             ["title"])
+    def make_movie(title: str, shots: list | None = None, size: str = "", transition: str = "", transition_seconds: float = 0.5,
                    narrate: bool = True, captions: bool = True, music: str = "", music_volume: float = 0.18, duck: bool = True,
                    save_as: str = ""):
-        # A small model miscounts ("three shots" becomes two). Compare with the user's own words once; a repeat goes through.
-        want = asked_shots(getattr(reg, "user_request", "") or "")
-        have = sum(1 for x in shots if isinstance(x, dict) and (x.get("prompt") or x.get("clip")) and not x.get("card"))
-        seen = getattr(reg, "film_count_seen", None)
-        if seen is None:
-            seen = reg.film_count_seen = set()
-        if want and have < want and (title, want) not in seen:
-            seen.add((title, want))
-            return (f"ERROR: the user asked for {want} shots but your storyboard has only {have} (title and end cards do not count). "
-                    f"Write a storyboard with at least {want} shots that each have a prompt, then call make_movie again.")
+        if not shots:
+            plan = load_plan(_slug(title))
+            if not plan:
+                return (f"ERROR: there is no plan called {title!r}. Call plan_movie first (title, style, cast, scenes with shots), "
+                        f"then make_movie with the same title. list_movies shows the plans that exist.")
+            shots, size, transition = expand_plan(plan), size or plan["size"], transition or plan["transition"]
+        else:
+            planned = sum(max(1, min(5, float(x.get("seconds") or 3))) for x in shots if isinstance(x, dict))
+            n = sum(1 for x in shots if isinstance(x, dict) and (x.get("prompt") or x.get("clip")) and not x.get("card"))
+            if (problem := request_guard(title, n, planned, "make_movie")):
+                return problem
         try:
-            return produce(title, shots, size, transition, max(0.2, min(1.5, float(transition_seconds or 0.5))), music,
-                           max(0.05, min(1.0, float(music_volume or 0.18))), bool(duck), bool(narrate), bool(captions), save_as)
+            return produce(title, shots, size or "landscape", transition or "cut", max(0.2, min(1.5, float(transition_seconds or 0.5))),
+                           music, max(0.05, min(1.0, float(music_volume or 0.18))), bool(duck), bool(narrate), bool(captions), save_as)
         except FilmError as e:
             return f"ERROR: {e}"
 
@@ -548,15 +704,20 @@ def add_film_tools(reg: Registry, policy: Policy, cfg: dict) -> None:
              {"slug": S})
     def list_movies(slug: str = ""):
         if slug:
-            f = movies / _slug(slug) / "movie.json"
+            d = movies / _slug(slug)
+            f = d / "plan.json" if (d / "plan.json").is_file() else d / "movie.json"      # the plan is the thing to edit
             return f.read_text(encoding="utf-8") if f.is_file() else f"No movie called {slug!r}. Call list_movies without a slug."
         rows = []
-        for f in sorted(movies.glob("*/movie.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:30]:
+        files = sorted({p.parent for p in (*movies.glob("*/plan.json"), *movies.glob("*/movie.json"))},
+                       key=lambda d: max((d / n).stat().st_mtime for n in ("plan.json", "movie.json") if (d / n).is_file()), reverse=True)
+        for d in files[:30]:
+            f = d / "plan.json" if (d / "plan.json").is_file() else d / "movie.json"
             try:
-                d = json.loads(f.read_text(encoding="utf-8"))
+                info = json.loads(f.read_text(encoding="utf-8"))
             except ValueError:
                 continue
-            mp4 = f.parent / f"{f.parent.name}.mp4"
-            rows.append(f"{d.get('updated', '')}  {f.parent.name}  '{d.get('title', '')}'  {len(d.get('shots', []))} shots  "
-                        f"{'done: ' + str(mp4) if mp4.is_file() else 'not finished (call make_movie again to resume)'}")
+            mp4 = d / f"{d.name}.mp4"
+            n = sum(len(sc["shots"]) for sc in info.get("scenes", [])) or len(info.get("shots", []))
+            rows.append(f"{info.get('updated', '')}  {d.name}  '{info.get('title', '')}'  {n} shots  "
+                        f"{'done: ' + str(mp4) if mp4.is_file() else 'not finished (call make_movie again to build/resume)'}")
         return "\n".join(rows) or "No movies yet."

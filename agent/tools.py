@@ -977,7 +977,8 @@ def build_tools(policy: Policy, cfg: dict) -> Registry:
     reg.render_clip = render_clip                 # make_movie (tools_film.py) renders its shots through this
 
     @reg.add("comfy_video",
-             "Make a short video with ComfyUI (Wan 2.2). Use this for ANY request to make a video, animation or clip. "
+             "Make ONE short clip (1-5 seconds) with ComfyUI (Wan 2.2). Use it for a single clip or animation. For anything longer "
+             "than 5 seconds, a film, a story or several shots, use plan_movie then make_movie instead. "
              "prompt: ONE vivid sentence built from what the USER asked for: the subject they named + what it does + where + "
              "light or camera. Never reuse words that are not in their request. With image= (a picture in your workspace) it "
              "animates that picture and the prompt describes only the MOTION. seconds 1-5 (default 2), size "
@@ -986,6 +987,12 @@ def build_tools(policy: Policy, cfg: dict) -> Registry:
     def comfy_video(prompt: str, image: str = "", seconds: float = 2, size: str = "square", seed: int = -1):
         if (problem := off_topic(prompt)):
             return problem
+        from .tools_film import asked_seconds, shots_for
+        want = asked_seconds(getattr(reg, "user_request", "") or "")
+        if want > 8 and "make_movie" in reg.tools:
+            return (f"ERROR: the user asked for about {round(want)} seconds, but comfy_video makes ONE clip of at most 5 seconds. "
+                    f"Make a film instead: call plan_movie first (one art style, the cast, scenes with about {shots_for(want)} shots of 5 s in "
+                    f"all), then make_movie with the same title. Do not call comfy_video again for this request.")
         path, msg = render_clip(prompt, image, seconds, size, seed)
         if not path:
             return msg

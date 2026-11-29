@@ -168,7 +168,7 @@ def test_no_voice_is_a_note_not_a_failure(env):
 def test_validation_errors(env):
     reg, _, ws, _, _ = env
     f = reg.tools["make_movie"].fn
-    assert "at least one shot" in f(title="x", shots=[])
+    assert "no plan called" in f(title="x", shots=[])      # no shots = build the saved plan, and there is none
     assert "cannot continue" in f(title="x", shots=[{"prompt": "a", "continue": True}])
     assert "needs one of" in f(title="x", shots=[{"seconds": 2}])
     assert "limit of" in f(title="x", shots=[{"card": "a"}] * 31)
@@ -213,7 +213,86 @@ def test_asked_shot_count_is_enforced_once(env):
     assert out.startswith("ERROR") and "asked for 3 shots" in out and not calls
     three = two[:2] + [{"prompt": "a fox sleeps", "seconds": 1}]
     assert reg.tools["make_movie"].fn(title="Fox", shots=three, narrate=False).startswith("DONE")
-    # the same short storyboard is let through the second time (the user may really want two)
+    # the same short storyboard is refused twice, then let through (the user may really want two)
     reg.user_request = "Make a film with three shots about a bear"
-    reg.tools["make_movie"].fn(title="Bear", shots=two, narrate=False)
+    for _ in range(2):
+        assert reg.tools["make_movie"].fn(title="Bear", shots=two, narrate=False).startswith("ERROR")
     assert reg.tools["make_movie"].fn(title="Bear", shots=two, narrate=False).startswith("DONE")
+
+
+CAST = [{"name": "Mika", "look": "a girl of ten with a short black bob and a yellow raincoat"},
+        {"name": "Kuro", "look": "a small black cat with green eyes"}]
+
+
+def a_plan(shots_per_scene=2, **kw):
+    scene = lambda i: {"title": f"Scene {i}", "setting": f"scene {i} place, evening rain",
+                       "shots": [{"action": f"Mika walks, step {k}", "characters": ["Mika", "Kuro"] if k == 0 else ["Mika"],
+                                  "camera": "wide", "seconds": 2, "narration": f"Line {i}{k}."} for k in range(shots_per_scene)]}
+    return dict(title="Rain Walk", style="soft anime, cel shading, pastel colours", characters=CAST,
+                scenes=[scene(1), scene(2)], **kw)
+
+
+def test_plan_then_build_composes_every_prompt_and_continues_inside_scenes(env):
+    reg, _, ws, calls, _ = env
+    import agent.voice as vm
+    vm.available = lambda: (False, "off")                     # no narration needed here
+    out = reg.tools["plan_movie"].fn(**a_plan())
+    assert out.startswith("PLAN 'Rain Walk': 2 scenes, 4 shots") and "NEXT:" in out
+    assert (ws / "movies" / "rain-walk" / "plan.json").is_file()
+    out = reg.tools["make_movie"].fn(title="Rain Walk")
+    assert out.startswith("DONE"), out
+    assert len(calls) == 4
+    for c in calls:                                           # the code, not the model, repeats the style on every shot
+        assert c["prompt"].startswith("soft anime, cel shading, pastel colours.") and "evening rain" in c["prompt"]
+    assert "a girl of ten with a short black bob" in calls[0]["prompt"] and "small black cat" in calls[0]["prompt"]
+    assert "small black cat" not in calls[1]["prompt"]       # only the characters named in that shot
+    # shot 2 continues from shot 1 (same scene); shot 3 is a new scene: a fresh start
+    assert calls[0]["image"] == "" and calls[1]["image"].endswith("_start.png") and calls[2]["image"] == ""
+    # title card + 4 shots + end card
+    assert len(__import__("json").loads((ws / "movies" / "rain-walk" / "movie.json").read_text())["shots"]) == 6
+    # editing the plan re-renders only what changed
+    plan = a_plan()
+    plan["scenes"][1]["shots"][1]["action"] = "Mika stops and looks up"
+    reg.tools["plan_movie"].fn(**plan)
+    n = len(calls)
+    assert "1 shot(s) rendered" in reg.tools["make_movie"].fn(title="Rain Walk") and len(calls) == n + 1
+
+
+def test_plan_validation(env):
+    reg, _, ws, _, _ = env
+    p = reg.tools["plan_movie"].fn
+    assert "art style" in p(title="x", style=" ", scenes=[{"setting": "s", "shots": [{"action": "a"}]}])
+    assert "at least one scene" in p(title="x", style="s", scenes=[])
+    assert "needs an action" in p(title="x", style="s", scenes=[{"setting": "s", "shots": [{"camera": "wide"}]}])
+    out = p(title="ghost", style="s", characters=CAST, scenes=[{"setting": "s", "shots": [{"action": "a", "characters": ["Ghost"]}]}])
+    assert out.startswith("PLAN") and "Ghost had no fixed look" in out and "Cast: Ghost: Ghost" in out    # added, not refused
+    assert "in parts" in p(title="x", style="s", scenes=[{"setting": "s", "shots": [{"action": "a"}] * 29}])
+    assert "no plan called" in reg.tools["make_movie"].fn(title="nothing here")
+
+
+def test_one_minute_request_needs_about_twelve_shots(env):
+    reg, _, ws, calls, _ = env
+    reg.user_request = "make one minute anime video"
+    short = a_plan(shots_per_scene=3)                         # 6 shots of 2 s = 12 s
+    out = reg.tools["plan_movie"].fn(**short)
+    assert out.startswith("ERROR") and "about 60 seconds" in out and "12 shots of seconds=5" in out
+    assert not (ws / "movies" / "rain-walk" / "plan.json").exists()
+    for _ in range(2):                                        # repeating the same short plan is refused again...
+        assert reg.tools["plan_movie"].fn(**short).startswith("ERROR")
+    assert "6 scenes of 2 shots" not in out and "scenes of" in out and "Repeating it will not work" in out
+    assert reg.tools["plan_movie"].fn(**short).startswith("PLAN")        # ...but after 3 refusals it goes through (no endless loop)
+    long_plan = a_plan(shots_per_scene=6)
+    for sc in long_plan["scenes"]:
+        for sh in sc["shots"]:
+            sh["seconds"] = 5
+    reg.user_request = "make one minute anime video"
+    assert reg.tools["plan_movie"].fn(**dict(long_plan, title="Long One")).startswith("PLAN")      # 12 x 5 s = 60 s
+
+
+def test_comfy_video_refuses_a_one_minute_request_and_points_to_the_film_tools(env):
+    reg, *_ = env
+    reg.user_request = "make one minutes anime video"
+    out = reg.tools["comfy_video"].fn(prompt="an anime girl sitting in a cosy room")
+    assert out.startswith("ERROR") and "plan_movie" in out and "12 shots" in out
+    reg.user_request = "make a 4 second video of an anime girl"          # a short clip still goes to comfy_video
+    assert not reg.tools["comfy_video"].fn(prompt="an anime girl sitting in a cosy room").startswith("ERROR: the user asked")

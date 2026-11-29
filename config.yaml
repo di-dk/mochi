@@ -126,6 +126,7 @@ comfyui:
   url: http://127.0.0.1:8188
   path: ""                              # where ComfyUI is installed, for comfy_start (empty = ~/ComfyUI)
   free_llm_before: true                  # unload Ollama's language model from the GPU before a ComfyUI job (it reloads by itself)
+  free_before_llm: true                  # the other way round: ask ComfyUI to release GPU memory before each chat turn when the GPU is under pressure
   default_checkpoint: ""                  # empty = first checkpoint ComfyUI reports
 
 video:

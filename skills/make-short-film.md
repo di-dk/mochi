@@ -1,44 +1,33 @@
 name: make-short-film
-description: Direct a short film: storyboard, ComfyUI shots, narration, captions, music and joins in ONE make_movie call
+description: Make a film in two steps: plan_movie (style, cast, scenes, shots), then make_movie builds every shot
 
-Use for a film, short movie, trailer or story told in several shots. One clip or a quick vertical short: use comfy_video or
-make-video instead. Editing the user's own clips: join_clips, media_convert, mix_audio.
+Use for a film, a story, a trailer or ANY video longer than 5 seconds ("a minute", "several scenes"). comfy_video makes ONE
+5 s clip only: never use it for a long video. Quick vertical short with a voice: make-video. User's own clips: join_clips.
 
-RULES
-- ONE make_movie call makes the whole film. Never render shots one by one with comfy_video. If it says ERROR, tell the user
-  what failed, then call make_movie again with the SAME storyboard: finished shots are kept, only the rest renders.
-- Be honest about size: each shot is 1-5 s at 640x368 (landscape) or 368x640 (portrait), about 1.5 min of GPU time. A
-  one-minute film is about 20 shots, roughly half an hour. Say so before starting. Max 30 shots per call: for a longer
-  film make it in parts (acts) and join the parts with join_clips.
-- No generated music or sound effects exist yet. Music only if the user gives an audio file (music=path).
+STEP 1: PLAN. Call plan_movie before any video exists.
+- style: ONE art style for the whole film in the user's words (e.g. their medium, look, colours, mood). The tool adds it to
+  every shot, so you never have to repeat it.
+- characters: each with a name and a FIXED look (age, hair, face, clothes, colours). The tool pastes it into every shot they
+  are in. Same look = same character. Max 3 or 4 characters.
+- scenes: 2-6 scenes that tell a story with a start, a middle and an end. Each has a setting (place, time, light, weather)
+  and 3-6 shots. One shot = ONE action we can see (who does what), plus camera (wide, close-up, push in, pan, low angle).
+  Vary the camera. Describe only what is seen: no thoughts, no text in the picture, no real people's names.
+- Length: a shot is at most 5 s, so a film of N seconds needs about N/5 shots of seconds=5. One minute = 12 shots. The
+  tool refuses a plan that is too short for what the user asked: add shots, do not shorten the film.
+- narration: 1-2 short sentences per shot (about 2.5 words per second), or none for quiet beats. caption: 2-6 words.
+- A shot after the first in a scene continues from the shot before by default (smooth action). Set continue=false for a
+  cut to a new view of the same place.
 
-STEPS
-1. If the idea is vague, ask ONE question (who, where, mood, how long), then go.
-2. Fix the look first. Write one CHARACTER line and one SETTING line (age, clothes, colours, time of day, weather).
-   Copy them word for word into every shot prompt that shows them: that is what keeps the film consistent.
-3. Shot list: 1 title card, then 5-20 shots, each a single action, ending with a card for the end or credits.
-   Prompt = ONE sentence: subject + action + place + light + camera (push in, pan, handheld, wide, close-up).
-   Describe only what is seen. No names of real people, no text in the picture (put words in caption).
-4. Flow: continue=true when the action carries on from the shot before (same place, same character, next
-   movement). It starts from that shot's last frame. A new place or a time jump is a new shot without continue.
-5. Narration: 1-2 short sentences, about 2.5 words per second of the shot. Longer holds the last frame (the tool warns:
-   split that shot in two). Skip narration for silent beats. caption = 2-6 words on screen.
-6. transition: cut for action, fade or dissolve for time passing, fadeblack between acts. Default cut.
-7. Call make_movie(title, shots, size, transition, ...). narrate and captions default to on; set false to turn off.
-8. When it says DONE: look at the attached frame once, then tell the user the path, length and shot count. Offer changes.
+STEP 2: BUILD. Tell the user the plan in 2-3 lines, then call make_movie(title=<same title>) with NO shots. It renders every
+shot one after another (about 1.5 min each: say so), speaks the narration, adds captions and a title and end card, joins
+everything and files it in workspace/movies/<title>/. Never render shots one by one yourself.
+- ERROR in the middle: tell the user what failed, then call make_movie(title) again: finished shots are kept.
+- DONE: look at the attached frame once, then tell the user the path, length and shot count. Offer changes.
 
-EDITING AN EXISTING FILM
-- list_movies shows the films; list_movies(slug=<folder>) shows the storyboard. Change only the shots the user
-  mentions and call make_movie again with the same title: unchanged shots are reused, so it is fast. Changing a shot
-  also redoes the shots after it that use continue.
-- To add the user's own footage: a shot with clip=<path> (optional start, end). A card=<text> shot is a title card.
-- A different voice-over or music on a finished video: mix_audio. A reference picture of a character from a clip:
-  extract_frame(video, output, at=last|first|seconds), then use it as image= in a shot to animate it.
-
-Shape (fill in <...> from the user's story, never copy words from this recipe):
-make_movie(title=<title>, size=landscape, transition=fade, shots=[
- {card: <title>, seconds: 2},
- {prompt: <CHARACTER> <action> in <SETTING>, <light>, <camera>, seconds: 3, narration: <line>, caption: <words>},
- {prompt: <CHARACTER> <next movement>, seconds: 3, continue: true},
- {card: <the end>, seconds: 2}])
-<!-- requires: make_movie -->
+CHANGING A FILM
+- list_movies(slug=<folder>) shows the plan. Change only what the user asks (a scene, a shot, the style, a look), call
+  plan_movie again with the same title, then make_movie(title). Unchanged shots are reused, so it is fast.
+- Their own footage: make_movie(title, shots=[{clip: <path>}, ...]) or join_clips. Voice-over or music on a finished
+  video: mix_audio. A reference picture from a clip: extract_frame, then image= in a shot.
+- No generated music exists: music only if the user gives an audio file (music=path).
+<!-- requires: plan_movie, make_movie -->
