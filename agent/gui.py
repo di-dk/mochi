@@ -3,13 +3,15 @@ window with pywebview. It drives the same Agent as the terminal.
 
   mochi --gui
 
-Safety: the server listens on 127.0.0.1 only, every request needs a random per-run token, and the Host header
-must be the local address (stops other web pages from talking to her). Files are served only from her workspace
+Safety: the server listens on 127.0.0.1 only, every request needs a random token (kept, with the port, in the
+owner-only file logs/gui-session.json so an open window reconnects after a restart), and the Host header must be the local
+address (stops other web pages from talking to her). Files are served only from her workspace
 and only images, video, audio and PDF are shown inline (anything else is a download).
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import threading
@@ -17,6 +19,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.request import Request, urlopen
 
 import html as html_lib
 
@@ -67,6 +70,7 @@ class GuiApp:
         self.cfg = cfg
         self.bus = Bus()
         self.token = secrets.token_urlsafe(24)
+        self.epoch = secrets.token_hex(4)          # changes whenever the server starts: tells an open page to reload
         self.agent: Agent | None = None
         self.busy = False
         self.error = ""
@@ -307,7 +311,7 @@ class GuiApp:
         """Everything a freshly opened page needs, plus where to start listening for new events."""
         with self.bus.cv:
             since = self.bus.base + len(self.bus.events)
-        return {**self.info(), "theme": self.theme(), "auto_mode": self.auto_mode(), "wake": self.wake_enabled(), "since": since, "chat_id": self.chat_id, "transcript": list(self.transcript),
+        return {**self.info(), "theme": self.theme(), "auto_mode": self.auto_mode(), "wake": self.wake_enabled(), "pet": self.pet_enabled(), "since": since, "chat_id": self.chat_id, "transcript": list(self.transcript),
                 "workspace": str(self.agent.policy.workspace) if self.agent else "",
                 "tools": len(self.agent.registry.tools) if self.agent else 0}
 
@@ -328,7 +332,22 @@ class GuiApp:
         v.warm()
         return {"ok": True}
 
+    def pet_enabled(self) -> bool:
+        return bool((self.cfg.get("pet") or {}).get("enabled", True))
+
     def pet(self, cmd: str) -> str:
+        """show / hide the desktop pet, or switch pet mode off / on for good (saved in config.local.yaml)."""
+        if cmd in ("off", "on"):
+            self.cfg.setdefault("pet", {})["enabled"] = cmd == "on"
+            try:
+                save_local_setting("pet", "enabled", cmd == "on")
+            except OSError as e:
+                return f"could not save: {e}"
+            if cmd == "off" and self.pet_hook is not None:
+                self.pet_hook("hide")                  # the pet goes away now; the pet code is not loaded at her next start
+            return "ok" if cmd == "off" or self.pet_hook is not None else "ok: restart Mochi to bring the pet back"
+        if not self.pet_enabled():
+            return "Pet mode is switched off. Turn it on with the Pet switch, or set pet.enabled: true in config.local.yaml."
         if self.pet_hook is None:
             return "Pet mode is not set up on this PC yet (see the README, Pet mode)."
         self.pet_hook("show" if cmd == "show" else "hide")
@@ -478,6 +497,7 @@ class GuiApp:
 
 def make_handler(app: GuiApp, host_header: str):
     page = (WEB / "index.html").read_text(encoding="utf-8")
+    hosts = {host_header, "localhost:" + host_header.rsplit(":", 1)[-1]}      # loopback names only: a rebinding site is refused
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -501,7 +521,7 @@ def make_handler(app: GuiApp, host_header: str):
             self._send(code, json.dumps(obj).encode("utf-8"))
 
         def _ok(self) -> bool:
-            if self.headers.get("Host", "") != host_header:
+            if self.headers.get("Host", "") not in hosts:
                 self._json({"error": "bad host"}, 403)
                 return False
             q = parse_qs(urlparse(self.path).query)
@@ -515,6 +535,8 @@ def make_handler(app: GuiApp, host_header: str):
         def do_GET(self):
             u = urlparse(self.path)
             q = parse_qs(u.query)
+            if u.path == "/health" and self.headers.get("Host", "") in hosts:      # no token: only says that Mochi is here
+                return self._json({"ok": True, "app": "mochi", "epoch": app.epoch})
             if not self._ok():
                 return
             if u.path == "/":
@@ -536,7 +558,7 @@ def make_handler(app: GuiApp, host_header: str):
                 self._json(app.chats())
             elif u.path == "/poll":
                 last = int((q.get("since") or ["0"])[0])
-                self._json({"events": app.bus.since(last)})
+                self._json({"events": app.bus.since(last), "epoch": app.epoch})
             elif u.path == "/models":
                 try:
                     self._json({"models": app.models()})
@@ -674,7 +696,7 @@ def make_handler(app: GuiApp, host_header: str):
             elif path == "/approve":
                 self._json({"ok": app.answer(str(body.get("id", "")), str(body.get("answer", "")))})
             elif path == "/pet":
-                self._json({"status": app.pet(str(body.get("cmd", "show")))})
+                self._json({"status": app.pet(str(body.get("cmd", "show"))), "pet": app.pet_enabled()})
             elif path == "/wake":
                 self._json({"status": app.set_wake(bool(body.get("on"))), "on": app.wake_enabled()})
             elif path == "/voice/status":
@@ -699,25 +721,90 @@ def make_handler(app: GuiApp, host_header: str):
     return Handler
 
 
-def serve(app: GuiApp) -> tuple[ThreadingHTTPServer, str]:
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: None)
+SESSION_FILE = ROOT / "logs" / "gui-session.json"
+
+
+def _read_session(f: Path | None) -> dict:
+    try:
+        d = json.loads(f.read_text(encoding="utf-8")) if f and f.is_file() else {}
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def running_mochi(session_file: Path | None) -> str:
+    """The URL of a Mochi window server that is already running (from the saved session), or ''. A second launch uses it
+    instead of starting another server, so servers never pile up and an open tab always points at the live one."""
+    d = _read_session(session_file)
+    port, tok = int(d.get("port") or 0), d.get("token") or ""
+    if not (port and tok):
+        return ""
+    try:
+        req = Request(f"http://127.0.0.1:{port}/health", headers={"Host": f"127.0.0.1:{port}"})
+        with urlopen(req, timeout=2) as r:
+            if json.loads(r.read().decode("utf-8")).get("app") == "mochi":
+                return f"http://127.0.0.1:{port}/?t={tok}"
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def serve(app: GuiApp, session_file: Path | None = None) -> tuple[ThreadingHTTPServer, str]:
+    """Start the window server on 127.0.0.1. With session_file, the token and the port are kept in an owner-only file and
+    reused after a restart, so a tab that is already open reconnects by itself (it keeps polling the same address)."""
+    saved = _read_session(session_file)
+    if session_file and isinstance(saved.get("token"), str) and len(saved["token"]) >= 20:
+        app.token = saved["token"]
+    srv = None
+    for want in ([int(saved["port"])] if session_file and str(saved.get("port", "")).isdigit() else []) + [0]:
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", want), lambda *a, **k: None)
+            break
+        except OSError:                      # the old port is taken: any free port, the page tells the user if it is stale
+            continue
     port = srv.server_address[1]
     host = f"127.0.0.1:{port}"
     srv.RequestHandlerClass = make_handler(app, host)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    if session_file:
+        try:
+            session_file.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(session_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"token": app.token, "port": port, "pid": os.getpid()}, f)
+        except OSError:
+            pass
     return srv, f"http://{host}/?t={app.token}"
 
 
-def run_gui(cfg: dict, pet: bool = False) -> int:
-    app = GuiApp(cfg)
-    srv, url = serve(app)
-    app.start_agent()
-    try:                                    # pet mode (Linux): this thread runs the desktop pet; the chat opens in the browser
+def load_pet(cfg: dict, requested: bool):
+    """The desktop pet module (Linux), or None. With pet.enabled: false it is not even imported (no GTK, no layer-shell), and
+    --pet only prints why nothing happened. Without GTK/layer-shell the normal chat window still works."""
+    if not bool((cfg.get("pet") or {}).get("enabled", True)):
+        if requested:
+            print("Pet mode is switched off (pet.enabled: false). Turn it on with the Pet switch in the chat window "
+                  "or set pet.enabled: true in config.local.yaml.")
+        return None
+    try:
         from pet import mochi_pet
+        return mochi_pet
     except Exception as e:  # noqa: BLE001 - no GTK / layer-shell: the normal chat window still works
-        mochi_pet = None
-        if pet:
+        if requested:
             print(f"Pet mode is not available here ({type(e).__name__}: {e}). See the README, Pet mode.")
+        return None
+
+
+def run_gui(cfg: dict, pet: bool = False) -> int:
+    existing = running_mochi(SESSION_FILE)
+    if existing and not pet:                 # she is already running: open her window, do not start a second copy
+        import webbrowser
+        print(f"Mochi is already running. Opening her window.\n{existing}")
+        webbrowser.open(existing)
+        return 0
+    app = GuiApp(cfg)
+    srv, url = serve(app, SESSION_FILE)
+    app.start_agent()
+    mochi_pet = load_pet(cfg, pet)
     if mochi_pet is not None:
         import webbrowser
         if not pet:

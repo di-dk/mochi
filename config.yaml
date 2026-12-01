@@ -136,6 +136,11 @@ video:
   command: []
   timeout_s: 1800
 
+pet:
+  # The desktop pet (./mochi --pet and the Pet button). false = switched off for good: the pet code is not loaded at all (no GTK,
+  # no layer-shell) and the pet's microphone is never used. The "Pet" switch in the chat window changes this and saves it.
+  enabled: true
+
 film:
   # Short films (make_movie): the most shots one call may render. Each generated shot takes about a minute and a half of GPU time,
   # so 30 shots is roughly 45 minutes. Longer films: make them in parts and join the parts with join_clips.

@@ -200,6 +200,7 @@ textarea:focus{border-color:var(--pink)}
     <div class="t"><b id="ctitle">New chat</b><span id="sub">starting…</span></div>
     <div class="sp"></div>
     <button id="petbtn" title="Pet mode: a small animated Mochi on top of your screen">🐾 Pet</button>
+    <button id="petswitch" title="Switch pet mode off (the pet is not loaded at all) or on again. Click to switch.">🐾 Pet: on</button>
     <button id="voicebtn" title="She reads her replies out loud">🔊 Voice: off</button>
     <button id="wakebtn" title="Hands-free: only react when you say her name (Mochi, ...). Click to switch.">👂 Wake: on</button>
     <button id="talkbtn" title="Talk to her: speak and she answers in her voice (hands-free)">🎙 Talk</button>
@@ -564,13 +565,37 @@ async function api(path,opt){
   return (await fetch(path,opt)).json();
 }
 function post(path,body){return api(path,{method:"POST",body:JSON.stringify(body),headers:{"Content-Type":"application/json"}})}
+let pollWake=null, srvEpoch=null, pollFails=0;
+const napFor=ms=>new Promise(r=>{ pollWake=r; setTimeout(r,ms); });          // a sleep that "online" / "tab visible" can cut short
+addEventListener("online",()=>{ if(pollWake) pollWake(); });
+document.addEventListener("visibilitychange",()=>{ if(!document.hidden && pollWake) pollWake(); });
 async function loop(){
   for(;;){
+    let r;
     try{
-      const r=await api("/poll?since="+since);
-      for(const e of r.events){ since=Math.max(since,e.id); evq.push(e);
-        if(e.kind==="token") vfeed(e.text); else if(e.kind==="done"||e.kind==="error") vflush(); else if(e.kind==="user"&&!e.queued){ vstop(); } }
-    }catch(err){ showBanner("Lost connection to her… retrying"); await new Promise(r=>setTimeout(r,1500)); }
+      const ctl=new AbortController(), timer=setTimeout(()=>ctl.abort(),40000);   // a hung request must not freeze the page
+      let resp;
+      try{ resp=await fetch("/poll?since="+since,{headers:{"X-Mochi-Token":TOKEN},signal:ctl.signal}); } finally { clearTimeout(timer); }
+      if(resp.status===403){          // the server is there but this tab's token is not its token: an old tab. Retrying cannot fix it.
+        showBanner("This window belongs to an older Mochi session. Close it and use the newest Mochi window.");
+        await napFor(4000); continue;
+      }
+      r=await resp.json();
+      if(!r || !Array.isArray(r.events)) throw new Error("unexpected reply");
+    }catch(err){                       // server unreachable (restarting, asleep, offline): keep trying, a little slower each time
+      pollFails++; showBanner("Reconnecting to her…");
+      await napFor(Math.min(5000, 400*pollFails)); continue;
+    }
+    if(pollFails){ pollFails=0; showBanner(""); }                     // she is back: take the warning away
+    if(r.epoch && srvEpoch && r.epoch!==srvEpoch){ location.reload(); return; }   // the server restarted: reload to get its state
+    srvEpoch=r.epoch||srvEpoch;
+    for(const e of r.events){          // a bug in handling one event must never look like a lost connection, nor stop the rest
+      since=Math.max(since,e.id);
+      try{
+        evq.push(e);
+        if(e.kind==="token") vfeed(e.text); else if(e.kind==="done"||e.kind==="error") vflush(); else if(e.kind==="user"&&!e.queued){ vstop(); }
+      }catch(err){ console.error("event error",e.kind,err); }
+    }
   }
 }
 async function loadModels(){
@@ -669,6 +694,9 @@ function drawThemes(){
     box.appendChild(b);
   });
 }
+let petOn=true;
+function showPetSwitch(on){ petOn=!!on; $("petswitch").textContent=on?"🐾 Pet: on":"🐾 Pet: off"; $("petbtn").style.display=on?"":"none"; }
+$("petswitch").onclick=async()=>{ try{ const r=await post("/pet",{cmd:petOn?"off":"on"}); showPetSwitch(r.pet); if(r.status!=="ok") showBanner(r.status.replace(/^ok: ?/,"")); }catch(e){ showBanner("Could not change pet mode."); } };
 $("petbtn").onclick=async()=>{ try{ const r=await post("/pet",{cmd:"show"}); if(r.status!=="ok") showBanner(r.status); }catch(e){ showBanner("Could not start pet mode."); } };
 let autoOn=false;
 function showAuto(on){ autoOn=!!on; const b=$("autobtn"); b.textContent=on?"⚡ Auto: ON":"⚡ Auto: off";
@@ -800,7 +828,7 @@ inp.addEventListener("input",()=>{inp.style.height="auto";inp.style.height=Math.
     const st=await api("/state"); since=st.since; ready=!!st.ready;
     if(ready){ $("sub").dataset.base=`${st.model} · ${st.tools} tools`; $("sub").textContent=$("sub").dataset.base; loadModels(); }
     else $("sub").textContent="waking up…";
-    applyTheme(st.theme||"auto",false); showAuto(st.auto_mode); showWake(st.wake!==false);
+    applyTheme(st.theme||"auto",false); showAuto(st.auto_mode); showWake(st.wake!==false); showPetSwitch(st.pet!==false);
     chatId=st.chat_id; renderTranscript(st.transcript||[]); if(st.busy) setBusy(true);
     await loadChats();
   }catch(e){ showBanner("Could not reach her yet…"); }

@@ -360,3 +360,165 @@ def test_the_window_shows_which_version_is_running(gui):
 def test_the_internal_file_marker_is_hidden_from_her_visible_text():
     html = (Path(__file__).parent.parent / "agent" / "web" / "index.html").read_text(encoding="utf-8")
     assert r"\[\[shared:" in html.split("function md(src){")[1][:400]
+
+
+# ---------------------------------------------------------------- connection that survives restarts
+def _bare_app(tmp_path):
+    cfg = copy.deepcopy(load_config(ROOT / "config.yaml"))
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    return GuiApp(cfg, make_agent=lambda a: FakeAgent(a, ws))
+
+
+def test_poll_and_health_carry_an_epoch_and_health_needs_no_token(gui):
+    app, base, h = gui
+    assert httpx.get(f"{base}/health").json() == {"ok": True, "app": "mochi", "epoch": app.epoch}
+    assert httpx.get(f"{base}/health", headers={"Host": "evil.example"}).status_code == 403
+    assert httpx.get(f"{base}/poll?since=0", headers=h).json()["epoch"] == app.epoch
+
+
+def test_localhost_name_is_accepted_but_other_names_are_not(gui):
+    app, base, h = gui
+    port = base.rsplit(":", 1)[1]
+    assert httpx.get(f"{base}/info", headers={**h, "Host": f"localhost:{port}"}).status_code == 200
+    for bad in ("localhost", f"evil.example:{port}", f"localhost.evil.example:{port}", f"127.0.0.1.evil.example:{port}"):
+        assert httpx.get(f"{base}/info", headers={**h, "Host": bad}).status_code == 403, bad
+
+
+def test_restart_keeps_the_same_address_and_token_so_open_tabs_reconnect(tmp_path):
+    import os
+    import stat
+    sess = tmp_path / "logs" / "gui-session.json"
+    app1 = _bare_app(tmp_path)
+    srv1, url1 = serve(app1, sess)
+    srv1.shutdown()
+    srv1.server_close()
+    assert stat.S_IMODE(sess.stat().st_mode) == 0o600 if os.name == "posix" else True
+    app2 = _bare_app(tmp_path)                                # a brand new process: new GuiApp, new epoch
+    srv2, url2 = serve(app2, sess)
+    try:
+        assert url2 == url1 and app2.token == app1.token and app2.epoch != app1.epoch
+        r = httpx.get(url2.split("/?")[0] + "/health").json()
+        assert r["epoch"] == app2.epoch                        # the open page sees a new epoch and reloads itself
+        assert httpx.get(url1.split("/?")[0] + "/info", headers={"X-Mochi-Token": app1.token}).status_code == 200
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+
+
+def test_a_second_launch_finds_the_running_server_and_a_dead_one_is_not_found(tmp_path):
+    from agent.gui import running_mochi
+    sess = tmp_path / "gui-session.json"
+    assert running_mochi(sess) == "" and running_mochi(None) == ""
+    app = _bare_app(tmp_path)
+    srv, url = serve(app, sess)
+    try:
+        assert running_mochi(sess) == url
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert running_mochi(sess) == ""                           # nothing answers any more: start a new one
+
+
+def test_taken_port_and_a_broken_session_file_fall_back_cleanly(tmp_path):
+    import socket
+    sess = tmp_path / "gui-session.json"
+    sess.write_text("{not json", encoding="utf-8")
+    app = _bare_app(tmp_path)
+    srv, url = serve(app, sess)                                # garbage file is ignored
+    srv.shutdown()
+    srv.server_close()
+    port = int(url.split(":")[2].split("/")[0])
+    busy = socket.socket()
+    busy.bind(("127.0.0.1", port))
+    busy.listen(1)
+    try:
+        app2 = _bare_app(tmp_path)
+        srv2, url2 = serve(app2, sess)                         # the saved port is in use: another free port, same token
+        try:
+            assert url2 != url and app2.token == app.token
+            assert json.loads(sess.read_text())["port"] == int(url2.split(":")[2].split("/")[0])
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+    finally:
+        busy.close()
+
+
+def test_the_page_loop_tells_a_stale_tab_from_a_down_server():
+    page = (ROOT / "agent" / "web" / "index.html").read_text(encoding="utf-8")
+    for needle in ("resp.status===403", "older Mochi session", "Reconnecting to her", "r.epoch!==srvEpoch", "location.reload()",
+                   "AbortController", 'addEventListener("online"', "visibilitychange"):
+        assert needle in page, needle
+    assert "Lost connection" not in page
+
+
+def test_the_page_script_declares_every_top_level_name_once():
+    """A name declared twice (let/const/function) is a SyntaxError that kills the whole page script silently: nothing is
+    drawn, nothing polls. This is cheap to check and was hit once when a new variable reused the name of a function."""
+    import collections
+    import re
+    page = (ROOT / "agent" / "web" / "index.html").read_text(encoding="utf-8")
+    js = re.findall(r"<script>(.*?)</script>", page, re.S)[-1]
+    names = collections.Counter(m.group(1) for m in re.finditer(r"^(?:async\s+)?(?:let|const|var|function)\s+([A-Za-z_$][\w$]*)", js, re.M))
+    for m in re.finditer(r"^(?:let|const|var)\s+([^;\n]+?);", js, re.M):               # let a=1, b=2;
+        for part in re.split(r",(?![^()\[\]]*[)\]])", m.group(1))[1:]:
+            names[part.split("=")[0].strip()] += 1
+    assert [n for n, c in names.items() if c > 1] == []
+
+
+# ---------------------------------------------------------------- pet mode can be switched off for good
+def test_pet_switch_off_and_on_is_saved_and_reported(gui):
+    app, base, h = gui
+    assert httpx.get(f"{base}/state", headers=h).json()["pet"] is True            # on by default
+    r = httpx.post(f"{base}/pet", headers=h, json={"cmd": "off"}).json()
+    assert r == {"status": "ok", "pet": False} and app.pet_enabled() is False
+    assert httpx.get(f"{base}/state", headers=h).json()["pet"] is False
+    from agent import core
+    saved = core.ROOT / "config.local.yaml"                                       # the fixture moved core.ROOT to a temp folder
+    assert saved.parent != ROOT                                                   # never the user's real config.local.yaml
+    assert "enabled: false" in saved.read_text(encoding="utf-8") and "pet:" in saved.read_text(encoding="utf-8")
+    shown = httpx.post(f"{base}/pet", headers=h, json={"cmd": "show"}).json()
+    assert "switched off" in shown["status"] and shown["pet"] is False            # the show button is refused while off
+    back = httpx.post(f"{base}/pet", headers=h, json={"cmd": "on"}).json()
+    assert back["pet"] is True and back["status"].startswith("ok") and "enabled: true" in saved.read_text(encoding="utf-8")
+
+
+def test_switching_the_pet_off_hides_a_running_pet(gui):
+    app, base, h = gui
+    calls = []
+    app.pet_hook = calls.append
+    httpx.post(f"{base}/pet", headers=h, json={"cmd": "show"})
+    httpx.post(f"{base}/pet", headers=h, json={"cmd": "off"})
+    assert calls == ["show", "hide"]
+    assert httpx.post(f"{base}/pet", headers=h, json={"cmd": "on"}).json()["status"] == "ok"   # a running pet can simply come back
+
+
+def test_the_pet_code_is_not_even_loaded_when_pet_mode_is_off(monkeypatch, capsys):
+    import sys
+    from agent.gui import load_pet
+    fake = SimpleNamespace(run=lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "pet", SimpleNamespace(mochi_pet=fake))
+    monkeypatch.setitem(sys.modules, "pet.mochi_pet", fake)
+    assert load_pet({"pet": {"enabled": True}}, False) is fake and load_pet({}, True) is fake      # default is on
+    monkeypatch.delitem(sys.modules, "pet.mochi_pet")
+    monkeypatch.delitem(sys.modules, "pet")
+    monkeypatch.setattr("builtins.__import__", _forbid_pet_import(__import__))
+    assert load_pet({"pet": {"enabled": False}}, False) is None
+    assert capsys.readouterr().out == ""                                                              # quiet unless --pet was given
+    assert load_pet({"pet": {"enabled": False}}, True) is None
+    assert "switched off" in capsys.readouterr().out
+
+
+def _forbid_pet_import(real):
+    def guard(name, *a, **k):
+        if name == "pet" or name.startswith("pet."):
+            raise AssertionError("the pet code was imported although pet mode is off")
+        return real(name, *a, **k)
+    return guard
+
+
+def test_the_page_has_a_pet_switch_that_hides_the_pet_button():
+    page = (ROOT / "agent" / "web" / "index.html").read_text(encoding="utf-8")
+    for needle in ('id="petswitch"', "showPetSwitch(st.pet!==false)", 'cmd:petOn?"off":"on"', 'style.display=on?"":"none"'):
+        assert needle in page, needle

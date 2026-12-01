@@ -231,6 +231,8 @@ an extra, and the chat window has a 🐾 Pet button to bring her back from it.
 - **She talks back in a speech bubble.** Approval questions appear there too, with Yes / Always / No buttons, and a button opens the full chat.
 - **Right-click menu:** stay where I put her / wander, her voice, the microphone (hands-free talking), auto mode, size (S M L XL), take a nap,
   open the full chat, hide her, quit.
+- **Switch it off.** The "🐾 Pet: on/off" switch in the chat window, or `pet.enabled: false` in `config.local.yaml`, turns pet mode off for good: the
+  pet button disappears, `--pet` does nothing, and her pet code (GTK, layer-shell, the pet's microphone) is not loaded at all.
 - **Set-up:** pet mode needs the GTK4 layer-shell library. `pet/install_layer_shell.sh` builds it into `~/.local` (its first lines tell you the one
   `sudo apt install` it needs). Her pictures and animations are not in git (about 25 MB): download `mochi-pet-animations.zip` from the release and
   unzip it in the Mochi folder (it creates `pet/sprites` and `pet/anim`), or make your own with ComfyUI: `python -m pet.make_sprites` then
@@ -318,7 +320,9 @@ A native chat window with her avatar, chat bubbles, a steady typewriter for ever
 pictures she makes, a model picker, a **Stop** button, and Allow / Always / Deny buttons for approvals. It is the
 same agent with the same settings and safety rules as the terminal, which keeps working as before. You can keep
 typing while she works. It uses `pywebview` (Edge WebView2, already part of Windows 11); without it she opens in
-your browser. The window talks to a local server on 127.0.0.1 protected by a random per-run token.
+your browser. The window talks to a local server on 127.0.0.1 protected by a random token. The token and the port are kept in `logs/gui-session.json` (readable only by you), so a window that is
+already open reconnects by itself when she restarts, and starting her a second time just opens the window that is already running.
+If the window ever shows "Reconnecting to her…" it retries on its own; "older Mochi session" means that tab is stale: close it.
 
 **Saved chats.** Every conversation is saved (in `workspace/chats/`) and listed in the sidebar, grouped by day,
 with search, rename and delete. Open an old chat and she remembers it: her own message history is restored, so you
@@ -487,7 +491,7 @@ Ask her for a film, a trailer or any video longer than 5 seconds and she works i
 
 ## Privacy
 
-- **Everything runs on your PC.** Her voice (speech-to-text and text-to-speech) and her chat window are local; the chat window only listens on `127.0.0.1` and needs a random per-run token. There is no telemetry or analytics.
+- **Everything runs on your PC.** Her voice (speech-to-text and text-to-speech) and her chat window are local; the chat window only listens on `127.0.0.1` and needs a random token. There is no telemetry or analytics.
 - **What can leave your PC**, and only when you ask for it: the `wikipedia` and GitHub search tools send your search words, the weather tool sends the city name (and so your IP address) to Open-Meteo, and importing a skill downloads it from GitHub. Skills are scanned before they are installed.
 - **What she keeps on disk**, all readable only by you: saved chats, the audit log `logs/audit.jsonl` (what you asked and what she did) and run logs. Set `privacy.audit_text: false` in `config.yaml` to leave the text of your messages out of the audit log, and `privacy.audit_max_mb` to choose when it rolls over. Her browser logins live in `.browser-profile/`, which is git-ignored.
 - **Never put API keys in a file.** Use the environment variable named in `llm.api_key_env`.
